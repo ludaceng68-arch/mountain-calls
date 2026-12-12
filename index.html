@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When the Mountain Calls — an ASCII roguelike</title>
+<style>
+  body { background:#0d1220; color:#d7e0ee; font-family:ui-monospace,Menlo,Consolas,monospace;
+         margin:0; padding:18px; display:flex; flex-direction:column; align-items:center; }
+  h1 { font-size:20px; margin:0 0 2px; letter-spacing:1px; }
+  .sub { color:#8fa3bf; font-size:13px; margin-bottom:12px; text-align:center; max-width:860px; }
+  #wrap { display:flex; gap:18px; flex-wrap:wrap; justify-content:center; }
+  #map { font-size:19px; line-height:1.08; background:#111a2e; border:1px solid #2b3c5e;
+         border-radius:8px; padding:12px 14px; white-space:pre; }
+  #side { width:330px; font-size:13.5px; line-height:1.55; }
+  #mini { font-size:17px; line-height:1.25; color:#9fc3e8; }
+  #log { margin-top:10px; color:#b9c9de; min-height:150px; }
+  #log div:last-child { color:#fff; }
+  #banner { color:#ffd479; font-weight:bold; min-height:20px; margin:8px 0; }
+  .wall{color:#46587a}.floor{color:#5d6f8c}.ice{color:#aee6ff}.chasm{color:#7a4fd0}
+  .exit{color:#ffd479;font-weight:bold}.rock{color:#98a2b5}.quest{color:#ffe27a;font-weight:bold}
+  .item{color:#8ef0b2}.clue{color:#ffd479}.enemy{color:#ff7a7a;font-weight:bold}
+  .telegraph{color:#fff;background:#a11;font-weight:bold}.player{color:#fff;font-weight:bold;
+  background:#2b5ea7;border-radius:3px}.dim{opacity:.38}.void{color:#111a2e}
+  .hp{color:#ff8f8f}.st{color:#8ef0b2}
+  input,button { background:#16223c; color:#d7e0ee; border:1px solid #2b3c5e; border-radius:6px;
+                 padding:5px 9px; font:inherit; font-size:13px; }
+  button { cursor:pointer; } button:hover { background:#1e2e50; }
+  .keys { color:#8fa3bf; font-size:12.5px; margin-top:12px; max-width:860px; text-align:center; line-height:1.7; }
+  b.key { color:#d7e0ee; background:#1e2e50; border-radius:4px; padding:0 5px; }
+</style>
+</head>
+<body>
+<h1>⛰ WHEN THE MOUNTAIN CALLS</h1>
+<div class="sub">An ASCII roguelike in nine seeded regions. One @, one quest — a relic, a curse
+or a beast — gear that opens the way, and a pass that changes behind you on the way home.
+Death ends the run.</div>
+<div>
+  Seed <input id="seed" size="18"> <button id="new">Start seed</button>
+  <button id="random">Random pass</button>
+</div>
+<div id="banner"></div>
+<div id="wrap">
+  <pre id="map"></pre>
+  <div id="side">
+    <div id="status"></div>
+    <pre id="mini"></pre>
+    <div id="log"></div>
+  </div>
+</div>
+<div class="keys">
+  Move / attack: <b class="key">←↑↓→</b> <b class="key">WASD</b> <b class="key">HJKL</b> + diagonals
+  <b class="key">QEZC</b> · Wait/rest <b class="key">.</b> · Throw stone (distract)
+  <b class="key">T</b>+dir · Shove (2 stamina, chasms kill) <b class="key">F</b>+dir ·
+  Eat ration <b class="key">R</b> · New pass <b class="key">Shift+N</b><br>
+  Legend: <span class="player">@</span> you · <span class="exit">+</span> pass exit ·
+  <span class="ice">~</span> ice (crampons) · <span class="chasm">v</span> chasm (rope) ·
+  <span class="quest">*</span> quest · <span class="clue">!</span> true clue ·
+  <span class="item">%</span> ration <span class="item">o</span> stones ·
+  w wolf · g goat (red = charging!) · W wraith (lantern/ward repel) · B the Beast
+</div>
+<script src="engine.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
