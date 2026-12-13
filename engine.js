@@ -8,6 +8,12 @@
  * (test.mjs) drives the same API headlessly. Reusable as a module:
  *   const { createGame } = require('./engine.js');   // Node
  *   window.MountainEngine.createGame(seed)           // browser
+ *
+ * Determinism contract: a given seed always produces the same pass and,
+ * for the same sequence of actions, the same outcome. Every random draw
+ * flows through the single RNG stored on the game object, in a fixed
+ * order; validation guards below never consume a draw, so rejecting a
+ * malformed action cannot desynchronise a replay.
  */
 (function (root, factory) {
   const api = factory();
@@ -17,6 +23,8 @@
   'use strict';
 
   // ------------------------------------------------------------ seeded RNG
+  // FNV-1a hash of the seed string, then mulberry32: tiny, fast, and good
+  // enough for level generation (not cryptography, and never used as such).
   function hashSeed(str) {
     let h = 2166136261 >>> 0;
     const s = String(str);
@@ -38,9 +46,21 @@
   class RNG {
     constructor(seed) { this.next = mulberry32(hashSeed(seed)); }
     float() { return this.next(); }
-    int(n) { return Math.floor(this.next() * n); }
-    range(lo, hi) { return lo + this.int(hi - lo + 1); }
-    pick(arr) { return arr[this.int(arr.length)]; }
+    /** Integer in [0, n). Rejects n < 1 instead of silently returning 0/NaN. */
+    int(n) {
+      if (!Number.isInteger(n) || n < 1) throw new RangeError(`RNG.int: n must be a positive integer, got ${n}`);
+      return Math.floor(this.next() * n);
+    }
+    /** Integer in [lo, hi], both inclusive. */
+    range(lo, hi) {
+      if (!Number.isInteger(lo) || !Number.isInteger(hi) || hi < lo)
+        throw new RangeError(`RNG.range: need integer lo <= hi, got ${lo}..${hi}`);
+      return lo + this.int(hi - lo + 1);
+    }
+    pick(arr) {
+      if (!Array.isArray(arr) || arr.length === 0) throw new RangeError('RNG.pick: empty array');
+      return arr[this.int(arr.length)];
+    }
     chance(p) { return this.next() < p; }
     shuffle(arr) {
       for (let i = arr.length - 1; i > 0; i--) {
@@ -59,6 +79,20 @@
     'Frozen Tarn', 'The Narrows', 'Rookery Crags',
     'Lantern Hollow', 'Scree Slope', 'The Summit Shrine',
   ];
+  // All balance numbers in one place, so tuning a run never means hunting
+  // through the rules code. Values are part of the determinism contract:
+  // changing one changes outcomes for existing seeds.
+  const TUNING = Object.freeze({
+    playerHp: 24, playerStamina: 6, startRations: 2, startStones: 3,
+    rationHeal: 8, waitStamina: 2, shoveStamina: 2,
+    shoveDamage: 2, shoveRockDamage: 3,
+    bumpBaseDamage: 3, spearBonus: 2, bumpDamageSpread: 3,
+    iceDamage: 1, curseDamage: 4, goatChargeBonus: 2, beastSwipe: 2,
+    throwRange: 6, distractTurns: 4,
+    sightOpen: 9, sightStorm: 6, sightDark: 3,
+    enemyAwareness: 9, chillEvery: 14, chillDamage: 1,
+    logLimit: 60,
+  });
   const GEAR = {
     crampons: { glyph: 'c', name: 'crampons', desc: 'ice no longer bites or slides you' },
     rope:     { glyph: 'r', name: 'climbing rope', desc: 'cross chasms (v) safely' },
@@ -77,10 +111,25 @@
     N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0],
     NE: [1, -1], NW: [-1, -1], SE: [1, 1], SW: [-1, 1],
   };
+  const DIR_LIST = Object.values(DIRS);   // fixed order: BFS tie-breaks depend on it
   const OPP = { N: 'S', S: 'N', E: 'W', W: 'E' };
+  const ACTION_TYPES = new Set(['move', 'wait', 'throw', 'shove', 'ration']);
+  // Static lookup tables are frozen so a shell (or a mod) cannot quietly
+  // rewrite the rules mid-run by mutating the exported objects.
+  for (const table of [GEAR, ENEMIES]) for (const v of Object.values(table)) Object.freeze(v);
+  Object.freeze(GEAR); Object.freeze(ENEMIES); Object.freeze(DIRS);
+  for (const v of Object.values(DIRS)) Object.freeze(v);
+
+  // ------------------------------------------------------------ small helpers
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const inBounds = (x, y) => x >= 0 && y >= 0 && x < RW && y < RH;
+  const tileKey = (x, y) => x + ',' + y;
+  // Chebyshev distance: diagonal steps cost 1, so this is the true
+  // "turns to reach" metric for adjacency and awareness checks.
+  const chebyshev = (ax, ay, bx, by) => Math.max(Math.abs(ax - bx), Math.abs(ay - by));
 
   // ------------------------------------------------------------ generation
-  function blankRegion(idx, rng) {
+  function blankRegion(idx) {
     const tiles = [];
     for (let y = 0; y < RH; y++) tiles.push(new Array(RW).fill('#'));
     return {
@@ -95,7 +144,7 @@
       for (let i = x; i < x + w; i++)
         if (i > 0 && j > 0 && i < RW - 1 && j < RH - 1) {
           r.tiles[j][i] = '.';
-          r.roomTiles.add(i + ',' + j);
+          r.roomTiles.add(tileKey(i, j));
         }
   }
   function carveCorridor(r, x0, y0, x1, y1, rng) {
@@ -107,7 +156,7 @@
     r.tiles[y][x] = '.';
   }
   function generateRegion(idx, rng) {
-    const r = blankRegion(idx, rng);
+    const r = blankRegion(idx);
     const rooms = [];
     const tries = 26;
     for (let t = 0; t < tries && rooms.length < 6; t++) {
@@ -132,8 +181,8 @@
     if (col < 2) exitDefs.push(['E', RW - 1, rng.range(3, RH - 4), idx + 1]);
     for (const [dir, x, y, to] of exitDefs) {
       r.exits[dir] = { x, y, to };
-      const ix = Math.max(1, Math.min(RW - 2, x));
-      const iy = Math.max(1, Math.min(RH - 2, y));
+      const ix = clamp(x, 1, RW - 2);
+      const iy = clamp(y, 1, RH - 2);
       carveCorridor(r, ix, iy, r.center.x, r.center.y, rng);
       r.tiles[iy][ix] = '.';
       r.tiles[y][x] = '+';
@@ -143,7 +192,7 @@
       if (r.tiles[y][x] !== '.') continue;
       const dCenter = Math.abs(x - r.center.x) + Math.abs(y - r.center.y);
       if (r.hazard === 'ice' && rng.chance(0.30)) r.tiles[y][x] = '~';
-      else if (r.hazard === 'chasm' && dCenter > 3 && r.roomTiles.has(x + ',' + y) && rng.chance(0.16)) r.tiles[y][x] = 'v';
+      else if (r.hazard === 'chasm' && dCenter > 3 && r.roomTiles.has(tileKey(x, y)) && rng.chance(0.16)) r.tiles[y][x] = 'v';
       else if (rng.chance(0.05)) r.tiles[y][x] = ',';
       else if (rng.chance(0.02)) r.tiles[y][x] = '^';
     }
@@ -158,9 +207,17 @@
   }
 
   // ------------------------------------------------------------ game state
+  /**
+   * Create a fresh run. `seed` may be any string/number; it is stored
+   * back on the game as a string so shells can display/share it.
+   * Throws TypeError only for null/undefined, which would otherwise
+   * silently hash to a surprising fixed pass.
+   */
   function createGame(seed) {
+    if (seed === null || seed === undefined)
+      throw new TypeError('createGame: seed is required (pass any string, e.g. a date)');
     const rng = new RNG(seed);
-    const quest = QUESTS[rng.int(3)];
+    const quest = QUESTS[rng.int(QUESTS.length)];
     const regions = [];
     for (let i = 0; i < 9; i++) regions.push(generateRegion(i, rng));
 
@@ -213,8 +270,11 @@
       region: 0, turn: 0, phase: 'out',       // out -> return -> won/dead
       log: [], clueSeen: false, kills: 0,
       player: {
-        x: start.x, y: start.y, hp: 24, maxHp: 24, stamina: 6, maxStamina: 6,
-        gear: new Set(), rations: 2, stones: 3, chill: 0,
+        x: start.x, y: start.y,
+        hp: TUNING.playerHp, maxHp: TUNING.playerHp,
+        stamina: TUNING.playerStamina, maxStamina: TUNING.playerStamina,
+        gear: new Set(), rations: TUNING.startRations,
+        stones: TUNING.startStones, chill: 0,
       },
       shrine,
     };
@@ -231,6 +291,7 @@
   }
   function makeEnemy(kind, x, y, rng) {
     const base = ENEMIES[kind];
+    if (!base) throw new RangeError(`makeEnemy: unknown kind ${kind}`);
     return {
       kind, x, y, hp: base.hp, maxHp: base.hp, dmg: base.dmg,
       glyph: base.glyph, name: base.name, state: 'idle',
@@ -239,13 +300,19 @@
   }
   function say(game, msg) {
     game.log.push(msg);
-    if (game.log.length > 60) game.log.shift();
+    if (game.log.length > TUNING.logLimit) game.log.shift();
   }
 
   // ------------------------------------------------------------ queries
   function region(game) { return game.regions[game.region]; }
+  /** True once a run has ended, however it ended. Shells should ask this
+   *  instead of re-listing terminal phases, so a future ending (e.g.
+   *  'escaped') cannot leave a shell accepting moves on a finished game. */
+  function isOver(game) {
+    return !!game && (game.phase === 'won' || game.phase === 'dead');
+  }
   function tileAt(r, x, y) {
-    if (x < 0 || y < 0 || x >= RW || y >= RH) return '#';
+    if (!inBounds(x, y)) return '#';
     return r.tiles[y][x];
   }
   function enemyAt(r, x, y) { return r.enemies.find((e) => e.x === x && e.y === y && e.hp > 0); }
@@ -253,23 +320,22 @@
     const t = tileAt(r, x, y);
     if (t === '#') return false;
     if (t === 'v') return forEnemy ? false : game.player.gear.has('rope');
-    if (t === '*') return true;
     return true;
   }
   function sightRadius(game) {
     const r = region(game);
-    if (r.dark && !game.player.gear.has('lantern')) return 3;
-    if (game.phase === 'return') return 6;   // storm closes in
-    return 9;
+    if (r.dark && !game.player.gear.has('lantern')) return TUNING.sightDark;
+    if (game.phase === 'return') return TUNING.sightStorm;   // storm closes in
+    return TUNING.sightOpen;
   }
   function visible(game) {
     const r = region(game), p = game.player, rad = sightRadius(game);
     const set = new Set();
     for (let y = p.y - rad; y <= p.y + rad; y++)
       for (let x = p.x - rad; x <= p.x + rad; x++) {
-        if (x < 0 || y < 0 || x >= RW || y >= RH) continue;
+        if (!inBounds(x, y)) continue;
         if (Math.hypot(x - p.x, y - p.y) > rad + 0.5) continue;
-        if (lineOfSight(r, p.x, p.y, x, y)) { set.add(x + ',' + y); r.explored.add(x + ',' + y); }
+        if (lineOfSight(r, p.x, p.y, x, y)) { set.add(tileKey(x, y)); r.explored.add(tileKey(x, y)); }
       }
     return set;
   }
@@ -286,15 +352,17 @@
     }
     return true;
   }
-  // BFS next-step toward a target tile (used by enemies and the test bot)
+  // BFS next-step toward a target tile (used by enemies and the test bot).
+  // The queue is consumed via a head index rather than shift(), which is
+  // O(n) per pop and made long paths quadratic in the region size.
   function pathStep(game, r, sx, sy, tx, ty, forEnemy) {
     if (sx === tx && sy === ty) return null;
     const key = (x, y) => y * RW + x;
     const prev = new Map([[key(sx, sy), null]]);
     const queue = [[sx, sy]];
-    while (queue.length) {
-      const [x, y] = queue.shift();
-      for (const [dx, dy] of Object.values(DIRS)) {
+    for (let head = 0; head < queue.length; head++) {
+      const [x, y] = queue[head];
+      for (const [dx, dy] of DIR_LIST) {
         const nx = x + dx, ny = y + dy;
         if (prev.has(key(nx, ny))) continue;
         const isTarget = nx === tx && ny === ty;
@@ -318,49 +386,56 @@
   // act(game, action) -> true if a turn was spent.
   // action: {type:'move',dir} {type:'wait'} {type:'throw',dir}
   //         {type:'shove',dir} {type:'ration'}
+  // Malformed actions (unknown type, missing/invalid direction, finished
+  // game) are rejected with `false` and spend no turn and no RNG draw,
+  // so a shell bug can never crash or desynchronise a run.
   function act(game, action) {
-    if (game.phase === 'won' || game.phase === 'dead') return false;
+    if (!game || !game.player || !Array.isArray(game.regions)) return false;
+    if (isOver(game)) return false;
+    if (!action || !ACTION_TYPES.has(action.type)) return false;
+    if ((action.type === 'move' || action.type === 'throw' || action.type === 'shove') &&
+        !Object.prototype.hasOwnProperty.call(DIRS, action.dir)) return false;
     const p = game.player, r = region(game);
     let spent = false;
 
     if (action.type === 'wait') {
-      p.stamina = Math.min(p.maxStamina, p.stamina + 2);
+      p.stamina = Math.min(p.maxStamina, p.stamina + TUNING.waitStamina);
       say(game, 'You catch your breath. (+2 stamina)');
       spent = true;
     } else if (action.type === 'ration') {
       if (p.rations <= 0) { say(game, 'No rations left.'); return false; }
       if (p.hp >= p.maxHp) { say(game, 'You are already full.'); return false; }
-      p.rations--; p.hp = Math.min(p.maxHp, p.hp + 8);
+      p.rations--; p.hp = Math.min(p.maxHp, p.hp + TUNING.rationHeal);
       say(game, 'You eat a ration. (+8 HP)');
       spent = true;
     } else if (action.type === 'throw') {
       if (p.stones <= 0) { say(game, 'No stones left to throw.'); return false; }
       const [dx, dy] = DIRS[action.dir];
       let x = p.x, y = p.y;
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < TUNING.throwRange; i++) {
         if (tileAt(r, x + dx, y + dy) === '#') break;
         x += dx; y += dy;
       }
       p.stones--;
-      for (const e of r.enemies) if (e.hp > 0) e.distract = { x, y, turns: 4 };
+      for (const e of r.enemies) if (e.hp > 0) e.distract = { x, y, turns: TUNING.distractTurns };
       say(game, 'Clatter! Every beast turns toward the stone.');
       spent = true;
     } else if (action.type === 'shove') {
       const [dx, dy] = DIRS[action.dir];
       const e = enemyAt(r, p.x + dx, p.y + dy);
       if (!e) { say(game, 'Nothing there to shove.'); return false; }
-      if (p.stamina < 2) { say(game, 'Too winded to shove (need 2 stamina).'); return false; }
-      p.stamina -= 2;
+      if (p.stamina < TUNING.shoveStamina) { say(game, 'Too winded to shove (need 2 stamina).'); return false; }
+      p.stamina -= TUNING.shoveStamina;
       const nx = e.x + dx * 2, ny = e.y + dy * 2;
       if (tileAt(r, nx, ny) === 'v') {
         e.hp = 0; game.kills++;
         say(game, `You shove the ${e.name} into the chasm!`);
       } else if (passable(game, r, nx, ny, true) && !enemyAt(r, nx, ny)) {
         e.x = nx; e.y = ny; e.telegraph = null;
-        damage(game, e, 2, 'shove');
+        damage(game, e, TUNING.shoveDamage, 'shove');
         say(game, `You shove the ${e.name} back.`);
       } else {
-        damage(game, e, 3, 'shove into rock');
+        damage(game, e, TUNING.shoveRockDamage, 'shove into rock');
         say(game, `You slam the ${e.name} into the rock.`);
       }
       spent = true;
@@ -369,7 +444,8 @@
       const nx = p.x + dx, ny = p.y + dy;
       const e = enemyAt(r, nx, ny);
       if (e) {                       // bump attack
-        const dmg = 3 + (p.gear.has('spear') ? 2 : 0) + game.rng.int(3);
+        const dmg = TUNING.bumpBaseDamage + (p.gear.has('spear') ? TUNING.spearBonus : 0) +
+          game.rng.int(TUNING.bumpDamageSpread);
         damage(game, e, dmg, 'attack');
         say(game, `You strike the ${e.name} for ${dmg}.` +
           (e.hp <= 0 ? ` It falls.` : ` (${e.hp} HP left)`));
@@ -406,7 +482,7 @@
     const p = game.player, r = region(game);
     const t = tileAt(r, p.x, p.y);
     if (t === '~' && !p.gear.has('crampons')) {
-      hurt(game, 1, 'The ice bites through your boots. (crampons would help)');
+      hurt(game, TUNING.iceDamage, 'The ice bites through your boots. (crampons would help)');
     }
     if (t === '*') {
       if (game.quest === 'relic') {
@@ -417,7 +493,7 @@
           r.tiles[p.y][p.x] = '.';
           completeQuest(game, 'Your ward charm flares — the curse breaks like ice. Now get home.');
         } else {
-          hurt(game, 4, 'The curse lashes out! You need a ward charm to break it.');
+          hurt(game, TUNING.curseDamage, 'The curse lashes out! You need a ward charm to break it.');
           p.x = r.center.x; p.y = r.center.y;
         }
       }
@@ -451,6 +527,7 @@
     const to = r.exits[dir].to;
     const dest = game.regions[to];
     const back = dest.exits[OPP[dir]];
+    if (!back) return false;         // malformed pass: stay put, spend no turn
     game.region = to;
     // step just inside the destination, beside its matching exit
     const [dx, dy] = DIRS[OPP[dir]];
@@ -490,8 +567,8 @@
     if (game.phase !== 'return') return;
     const p = game.player;
     p.chill++;
-    if (p.chill % 14 === 0 && !p.gear.has('cloak'))
-      hurt(game, 1, 'The storm chills you to the bone. (a wool cloak would help)');
+    if (p.chill % TUNING.chillEvery === 0 && !p.gear.has('cloak'))
+      hurt(game, TUNING.chillDamage, 'The storm chills you to the bone. (a wool cloak would help)');
   }
   function hurt(game, dmg, msg) {
     const p = game.player;
@@ -514,13 +591,13 @@
     const r = region(game), p = game.player;
     for (const e of r.enemies) {
       if (e.hp <= 0 || game.phase === 'dead') continue;
-      const dist = Math.max(Math.abs(e.x - p.x), Math.abs(e.y - p.y));
+      const dist = chebyshev(e.x, e.y, p.x, p.y);
       // wraiths respect lantern light and ward charms
       if (e.kind === 'wraith' && (p.gear.has('ward') ||
           (p.gear.has('lantern') && dist <= 3))) {
         const away = pathStep(game, r, e.x, e.y,
-          Math.max(1, Math.min(RW - 2, e.x + Math.sign(e.x - p.x) * 4)),
-          Math.max(1, Math.min(RH - 2, e.y + Math.sign(e.y - p.y) * 4)), true);
+          clamp(e.x + Math.sign(e.x - p.x) * 4, 1, RW - 2),
+          clamp(e.y + Math.sign(e.y - p.y) * 4, 1, RH - 2), true);
         if (away && !enemyAt(r, away[0], away[1])) { e.x = away[0]; e.y = away[1]; }
         continue;
       }
@@ -530,7 +607,7 @@
         if (step && !(step[0] === p.x && step[1] === p.y)) { e.x = step[0]; e.y = step[1]; }
         continue;
       }
-      if (dist > 9) continue;                    // asleep / unaware
+      if (dist > TUNING.enemyAwareness) continue;   // asleep / unaware
       // goat: telegraphs a charge in a straight line, then lunges
       if (e.kind === 'goat') {
         if (e.telegraph) {
@@ -539,7 +616,8 @@
           for (let i = 0; i < 3; i++) {
             const nx = e.x + dx, ny = e.y + dy;
             if (nx === p.x && ny === p.y) {
-              hurt(game, e.dmg + 2, `The crag goat charges into you for ${e.dmg + 2}!`);
+              hurt(game, e.dmg + TUNING.goatChargeBonus,
+                `The crag goat charges into you for ${e.dmg + TUNING.goatChargeBonus}!`);
               break;
             }
             if (!passable(game, r, nx, ny, true) || enemyAt(r, nx, ny)) break;
@@ -557,8 +635,8 @@
       // wolf: circles to flank when a packmate is near, flees when hurt
       let tx = p.x, ty = p.y;
       if (e.kind === 'wolf' && e.hp <= 2 && dist <= 3) {
-        tx = Math.max(1, Math.min(RW - 2, e.x + Math.sign(e.x - p.x) * 5));
-        ty = Math.max(1, Math.min(RH - 2, e.y + Math.sign(e.y - p.y) * 5));
+        tx = clamp(e.x + Math.sign(e.x - p.x) * 5, 1, RW - 2);
+        ty = clamp(e.y + Math.sign(e.y - p.y) * 5, 1, RH - 2);
       } else if (e.kind === 'wolf' && dist === 2) {
         tx = p.x + Math.sign(e.y - p.y); ty = p.y + Math.sign(e.x - p.x);
       }
@@ -569,39 +647,46 @@
       const step = pathStep(game, r, e.x, e.y, tx, ty, true);
       if (step && !(step[0] === p.x && step[1] === p.y) && !enemyAt(r, step[0], step[1])) {
         e.x = step[0]; e.y = step[1];
-        if (Math.max(Math.abs(e.x - p.x), Math.abs(e.y - p.y)) === 1 &&
-            e.kind === 'beast')
-          hurt(game, 2, 'The Beast swipes you as it closes in for 2.');
+        if (chebyshev(e.x, e.y, p.x, p.y) === 1 && e.kind === 'beast')
+          hurt(game, TUNING.beastSwipe, 'The Beast swipes you as it closes in for 2.');
       }
     }
     r.enemies = r.enemies.filter((e) => e.hp > 0 || e.kind === 'beast');
   }
 
   // ------------------------------------------------------------ rendering
+  const TILE_CLASS = {
+    '#': 'wall', '.': 'floor', ',': 'floor', '~': 'ice',
+    'v': 'chasm', '+': 'exit', '^': 'rock', '*': 'quest',
+  };
   // Returns rows of {ch, cls} for the current region (explored memory dimmed).
+  // Items/enemies are indexed by tile first, so a frame costs one pass over
+  // the grid instead of a linear find() per tile.
   function render(game) {
     const r = region(game), p = game.player;
     const vis = visible(game);
+    const itemAt = new Map(r.items.map((i) => [tileKey(i.x, i.y), i]));
+    const foeAt = new Map();
+    for (const e of r.enemies) if (e.hp > 0) foeAt.set(tileKey(e.x, e.y), e);
     const rows = [];
     for (let y = 0; y < RH; y++) {
       const row = [];
       for (let x = 0; x < RW; x++) {
-        const key = x + ',' + y;
+        const key = tileKey(x, y);
         const seen = vis.has(key), known = r.explored.has(key);
         let ch = ' ', cls = 'void';
         if (seen || known) {
           ch = tileAt(r, x, y);
-          cls = { '#': 'wall', '.': 'floor', ',': 'floor', '~': 'ice',
-                  'v': 'chasm', '+': 'exit', '^': 'rock', '*': 'quest' }[ch] || 'floor';
+          cls = TILE_CLASS[ch] || 'floor';
           if (!seen) cls += ' dim';
         }
         if (seen) {
-          const it = r.items.find((i) => i.x === x && i.y === y);
+          const it = itemAt.get(key);
           if (it) {
             ch = it.gear ? GEAR[it.gear].glyph : it.ration ? '%' : it.stones ? 'o' : '!';
             cls = it.clue ? 'clue' : 'item';
           }
-          const e = enemyAt(r, x, y);
+          const e = foeAt.get(key);
           if (e) { ch = e.glyph; cls = e.telegraph ? 'telegraph' : 'enemy'; }
           if (x === p.x && y === p.y) { ch = '@'; cls = 'player'; }
         }
@@ -613,7 +698,7 @@
   }
 
   return {
-    createGame, act, render, region, tileAt, pathStep, passable,
-    GEAR, ENEMIES, REGION_NAMES, RW, RH, DIRS,
+    createGame, act, render, region, tileAt, pathStep, passable, isOver,
+    GEAR, ENEMIES, REGION_NAMES, RW, RH, DIRS, TUNING,
   };
 });
