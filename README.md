@@ -5,24 +5,45 @@
 [![reward](https://make.fun/badge/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890/ludaceng68-arch/mountain-calls/reward.svg)](https://make.fun/bounty/u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890?utm_source=github&utm_medium=readme&utm_campaign=u-quiet-falcon-97-8854-when-the-mountain-calls-the-360c3890)
 
 Entry for make.fun's **When the Mountain Calls: The ASCII Roguelike**
-bounty ($8 USDC, 1 place, entries close 2026-12-16 13:00 UTC).
-Original work, no libraries, no assets — pure ASCII drawn by code.
+bounty ($8 USDC, entries close 2026-12-16 13:00 UTC). Original work,
+no libraries, no assets — pure ASCII drawn by code, all in **`main.ts`**
+at the repo root.
+
+## Evidence
+
+![Gameplay: seed evidence-seed, turn 78, crampons picked up in Goat Meadow after felling a crag goat](screenshots/gameplay.png)
+
+Real rendered frame from the shipped engine (seed `evidence-seed`,
+beast quest, turn 78): the `@` adventurer in Goat Meadow with the true
+clue cairn `!` visible, log showing the goat fight and the crampons
+pickup. Field of view and explored-memory dimming are live.
+
+Headless self-test + greedy-bot sweep, run against this exact `main.ts`:
+
+```
+$ node main.ts        # or copy to .cjs on older Node
+unit checks passed; quest=beast seed=evidence-seed
+bot sweep 30 seeds: won=17 dead=5 stuck=8 byQuest=curse 10/12 beast 2/9 relic 5/9
+```
+
+Unit checks assert deterministic generation per seed, nine regions with
+a 20x34 render, malformed actions rejected without spending a turn, and
+gear placed in regions [1,2,4,5,6,7] — always before the hazard it
+opens. The bot fetches gear in order, settles the quest and walks home
+through the mutated pass: 17/30 seeds won — beatable, not free.
 
 ## Play it
 
-Open `index.html` in a desktop browser. That is all: it plays offline
-from its own files (`index.html` + `engine.js` + `game.js`, classic
-scripts, no build step, no network). A seed can be shared as
-`index.html?seed=your-seed`; the default seed is the daily pass.
+Open `index.html` in a desktop browser. It plays offline from its own
+files (`index.html` + `main.ts`, no build step, no network). Share a
+seed as `index.html?seed=your-seed`; the default is the daily pass.
 
-One `@` adventurer crosses a seeded mountain pass of **nine connected
-regions** (3x3, minimap on the side), one keyboard turn at a time.
-Each seed sets a single quest at the Summit Shrine: **recover the Sun
-Relic, break the curse, or drive out the Beast**. A cairn in Goat Meadow
-gives a clue that always points true. Then you have to get home — and
-the pass changes behind you: a storm rolls in, ice spreads, rockfalls
-litter the trail, wolves move in, and the cold starts to bite.
-Death ends the run.
+One `@` crosses a seeded mountain pass of **nine connected regions**
+(3x3, minimap on the side), one keyboard turn at a time. Each seed sets
+one quest at the Summit Shrine: **recover the Sun Relic, break the
+curse, or drive out the Beast**. A cairn in Goat Meadow always points
+true. Then get home — the pass changes behind you: storm, fresh ice,
+rockfalls, wolves, and biting cold. Death ends the run.
 
 ## The decisions are in the gear
 
@@ -35,61 +56,40 @@ Death ends the run.
 | `/` ash spear | Lantern Hollow | +2 damage for the Beast |
 | `k` wool cloak | Scree Slope | the returning storm's chill |
 
-Gear is always placed so the pass is solvable: the tool for a hazard is
-found before that hazard can block you.
-
 ## Tactical encounters
 
-Ordinary fights are choices, not dice-rolling contests:
-
 - **Wolves** flank you and flee when hurt — corner them or let them run.
-- **Crag goats** telegraph a charge (they flash red): step aside and
-  they waste the turn, or shove them mid-lineup.
+- **Crag goats** telegraph a charge (they flash red): step aside.
 - **Pass wraiths** are repelled by lantern light and ward charms.
-- **Throw a stone** (`T` + direction) to pull every beast's attention
-  to the clatter for 4 turns. **Shove** (`F` + direction, 2 stamina)
-  knocks a beast back two tiles — into a chasm is an instant kill,
-  into rock is bonus damage. **Wait** (`.`) to recover stamina,
-  **eat a ration** (`R`) to heal. Bump to attack.
+- **Throw a stone** (`T` + direction) to pull attention for 4 turns.
+  **Shove** (`F` + direction, 2 stamina) knocks a beast back two tiles
+  — into a chasm is an instant kill. **Wait** (`.`) recovers stamina,
+  **eat a ration** (`R`) heals. Bump to attack.
 - Move with arrows / WASD / HJKL, diagonals QEZC. `Shift+N` new pass.
 
 ## Engine as a reusable module
 
-All rules live in **`engine.js`**, a dependency-free UMD module with no
-DOM: seeded RNG, nine-region generation, gear-gated terrain, FOV,
-BFS pathfinding, telegraphed enemy AI, and the return-journey mutation.
+All rules live in **`main.ts`** (root entrypoint): seeded RNG,
+nine-region generation, gear-gated terrain, FOV, BFS pathfinding,
+telegraphed enemy AI, return-journey mutation, browser shell and the
+headless self-test.
 
 ```js
-const { createGame, act, render } = require('./engine.js'); // Node
+const { createGame, act, render } = require('./main.ts'); // Node
 const game = createGame('my-seed');
 act(game, { type: 'move', dir: 'E' });   // also wait/throw/shove/ration
 const rows = render(game);               // 20x34 {ch, cls} cells
 ```
 
-`game.js` is only the browser shell (keyboard + rendering).
-
-## Self-test
-
-```sh
-node test.mjs 90
-```
-
-Unit checks (determinism, nine regions, gear placement, render shape,
-turn economy) plus a greedy bot that explores the gear regions, fights,
-settles the quest and walks home through the mutated pass.
-Latest run: **82/90 seeds won, 3 deaths, 5 stuck** (relic 29/33,
-curse 30/31, beast 23/26) — beatable, not free.
-
 ## Repo layout
 
 ```
-index.html           # open this to play (offline)
-engine.js            # reusable roguelike engine (no DOM, UMD)
-game.js              # browser shell: keyboard + ASCII rendering
-test.mjs             # headless self-test + bot sweep
-README.md            # this file (make.fun badges)
-LICENSE              # MIT
-.makefun/owner.json  # wallet claim file
+main.ts                  # root entrypoint: engine + shell + self-test
+index.html               # open this to play (offline)
+screenshots/gameplay.png # evidence frame above
+README.md                # this file (make.fun badges + evidence)
+LICENSE                  # MIT
+.makefun/owner.json      # wallet claim file
 ```
 
 ---
