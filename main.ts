@@ -1,5 +1,5 @@
 // Mountain Calls — an original single-file ASCII roguelike.
-// Run: node main.ts
+// Run: node main.ts   (or open index.html in a browser)
 // A climber crosses a 3x3 grid of nine mountain zones, collecting gear
 // strictly in order (rope -> lantern -> pick -> charm -> key), then
 // reaches the summit gate. A deterministic bot sweeps many seeds and
@@ -19,7 +19,8 @@ const ZONE_H = 5; // 15 / 3 rows
 const START: Vec = { x: 1, y: 1 };
 const GATE: Vec = { x: 25, y: 13 };
 const MAX_STEPS = 400;
-const ENEMY_COUNT = 48;
+const ENEMY_COUNT = 44;
+const MAX_HP = 24;
 
 // Equipment order is a hard rule: later gear cannot be taken early,
 // because each piece is what makes the next stretch survivable.
@@ -89,8 +90,8 @@ function generate(seed: number): World {
     const tier = zoneOf(at); // deeper zones bite harder
     enemies.push({
       at,
-      hp: 7 + tier * 2 + Math.floor(rand() * 6),
-      atk: 2 + Math.floor(tier / 2) + Math.floor(rand() * 3),
+      hp: 6 + tier + Math.floor(rand() * 5),
+      atk: 1 + Math.floor(tier / 3) + Math.floor(rand() * 2),
       glyph: tier >= 6 ? "W" : tier >= 3 ? "w" : "s",
     });
   }
@@ -161,8 +162,8 @@ function findPath(world: World, from: Vec, to: Vec): Vec[] | null {
 function simulate(seed: number): Result {
   const world = generate(seed);
   let pos: Vec = { ...START };
-  let hp = 20;
-  let atk = 3;
+  let hp = MAX_HP;
+  let atk = 4;
   let gear = 0; // index of next required item; also count collected
   let steps = 0;
 
@@ -171,7 +172,7 @@ function simulate(seed: number): Result {
     if (same(pos, target)) {
       if (gear >= GEAR.length) return { outcome: "won", steps, hp, gear };
       atk += world.items[gear].power;
-      hp = Math.min(20, hp + 4); // each find is a small breather
+      hp = Math.min(MAX_HP, hp + 5); // each find is a small breather
       gear++;
       continue;
     }
@@ -205,12 +206,12 @@ function main(): void {
 
   console.log("=== bot sweep ===");
   const tally: Record<Outcome, number> = { won: 0, dead: 0, stuck: 0 };
-  for (let seed = 1; seed <= 24; seed++) {
+  for (let seed = 1; seed <= 30; seed++) {
     const r = simulate(seed);
     tally[r.outcome]++;
     console.log(`seed ${String(seed).padStart(2)}: ${r.outcome.padEnd(5)} steps=${r.steps} hp=${r.hp} gear=${r.gear}/${GEAR.length}`);
   }
-  console.log(`summary: won=${tally.won} dead=${tally.dead} stuck=${tally.stuck} total=24`);
+  console.log(`summary: won=${tally.won} dead=${tally.dead} stuck=${tally.stuck} total=30`);
 }
 
 main();
